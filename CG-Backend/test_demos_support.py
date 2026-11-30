@@ -34,6 +34,22 @@ def test_planner_is_demo_activity():
     assert strands_lab_planner.is_demo_activity("El instructor demuestra Intelligent Recap", "") is True
 
 
+def test_una_practica_sin_demo_del_instructor_conserva_el_nombre():
+    """QA3: a leaked demo type must not turn Práctica: Creación into a demo slug."""
+    titulo = "Práctica: Creación de agentes con Copilot"
+    os.environ.pop("LAB_KEEP_PRACTICE", None)
+    assert strands_lab_planner.is_demo_activity(titulo, "demo") is False
+    assert strands_lab_writer.is_demo_plan({"lab_title": titulo, "is_demo": True}) is False
+    final = titulo
+    slug = "-".join(
+        "".join(c if c.isalnum() or c.isspace() else "" for c in final.lower()).split()
+    )
+    assert slug.startswith("práctica")
+    assert not slug.startswith("demo")
+    instructor = "Práctica: El instructor demostrará cómo obtener acuerdos"
+    assert strands_lab_planner.is_demo_activity(instructor, "") is True
+
+
 def test_planner_ensure_demo_title():
     assert strands_lab_planner.ensure_demo_title("Demo: Configuración") == "Demo: Configuración"
     assert strands_lab_planner.ensure_demo_title("Demostración: Configuración") == "Demo: Configuración"
@@ -113,10 +129,47 @@ def test_planner_extract_all_labs_with_demos():
 
 
 def test_writer_is_demo_plan():
-    assert strands_lab_writer.is_demo_plan({'is_demo': True, 'lab_title': 'Instalación'}) is True
+    os.environ.pop("LAB_KEEP_PRACTICE", None)
+    assert strands_lab_writer.is_demo_plan({'is_demo': True, 'lab_title': 'Instalación'}) is False
     assert strands_lab_writer.is_demo_plan({'is_demo': False, 'lab_title': 'Demo: Instalación'}) is True
     assert strands_lab_writer.is_demo_plan({'is_demo': False, 'lab_title': 'Demostración de Redes'}) is True
     assert strands_lab_writer.is_demo_plan({'is_demo': False, 'lab_title': 'Laboratorio de Redes'}) is False
+    os.environ["LAB_KEEP_PRACTICE"] = "0"
+    try:
+        assert strands_lab_writer.is_demo_plan({'is_demo': True, 'lab_title': 'Instalación'}) is True
+    finally:
+        os.environ.pop("LAB_KEEP_PRACTICE", None)
+
+
+def _slug_de_titulo(titulo: str) -> str:
+    safe = "".join(c if c.isalnum() or c.isspace() else "" for c in titulo.lower())
+    return "-".join(safe.split())
+
+
+def test_el_slug_de_la_practica_no_pasa_a_demo():
+    """QA4: lab 03-00-02 stayed práctica even when the model called it a demo."""
+    os.environ.pop("LAB_KEEP_PRACTICE", None)
+    titulo = "Práctica: Creación de un agente de SharePoint"
+    plan = {
+        "lab_id": "03-00-02",
+        "lab_title": titulo,
+        "is_demo": True,
+        "scope": "Demostración guiada realizada por el instructor.",
+    }
+    assert strands_lab_writer.is_demo_plan(plan) is False
+    assert strands_content_gen.is_demo_lesson({"title": titulo, "type": "demo"}) is False
+    final = titulo if not strands_lab_writer.is_demo_plan(plan) else strands_lab_writer.ensure_demo_title(titulo)
+    slug = _slug_de_titulo(final)
+    assert slug.startswith("práctica-creación")
+    assert not slug.startswith("demo")
+    nombre = f"lab-03-00-02-{slug}.md"
+    assert nombre.startswith("lab-03-00-02-práctica-creación")
+    instructor = {
+        "lab_title": "Práctica: El instructor demostrará la creación del agente",
+        "is_demo": False,
+        "scope": "",
+    }
+    assert strands_lab_writer.is_demo_plan(instructor) is True
 
 
 def test_writer_ensure_demo_formatting_spanish():

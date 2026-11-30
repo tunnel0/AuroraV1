@@ -33,15 +33,25 @@ _CARPETA_PLANNER = os.path.join("lambda", "strands_lab_planner")
 for _ruta in (_CARPETA_WRITER, _CARPETA_PLANNER, "lambda"):
     sys.path.insert(0, os.path.join(_HERE, _ruta))
 
+# Planner is the copy this import must bind. A previous test may have loaded
+# the writer sibling under the same name.
+sys.modules.pop("referent_check", None)
 from referent_check import (  # noqa: E402
     auditar_contrato,
     auditar_duraciones_curso,
+    auditar_duracion,
     auditar_laboratorio,
     auditar_plan,
+    carga_de_laboratorio,
     canonico,
     duracion_declarada,
     entorno_de_peticion,
+    auditar_requisitos,
+    extraer_anclajes,
     extraer_referentes,
+    inyectar_organizacion_y_pais,
+    reparar_anclajes_en_guia,
+    reparar_requisitos_contra_temario,
     mensaje_de_correccion,
     preflight_duracion,
     presupuesto_de_duracion,
@@ -413,6 +423,10 @@ def test_la_state_machine_pasa_el_contexto_al_expansor_de_lotes():
         if not str(parametros.get("FunctionName", "")).endswith(":function:LabBatchExpander"):
             continue
         encontrados += 1
+        # The whole state is passed so a missing optional key is not States.Runtime.
+        # The expander still reads outline_s3_key and manual_text_s3_key with .get.
+        if parametros.get("Payload.$") == "$":
+            continue
         payload = parametros.get("Payload") or {}
         assert "outline_s3_key.$" in payload, f"{nombre} no pasa el temario al expansor"
         assert "manual_text_s3_key.$" in payload, f"{nombre} no pasa el manual al expansor"
@@ -477,6 +491,7 @@ def _ejecutar_writer(
     objetos=None,
     existentes=None,
     almacen=None,
+    guias=None,
 ):
     """Ejecuta el handler real del Writer con S3 y el modelo simulados.
 
@@ -500,15 +515,22 @@ def _ejecutar_writer(
 
     def _generador_falso(lab_plans, master_context, model_provider="bedrock",
                          lesson_content="", previous_lab_context=""):
-        contextos.append(dict(master_context))
+        ctx = dict(master_context)
+        ctx["_previous_lab_context"] = previous_lab_context
+        contextos.append(ctx)
         indice = min(len(contextos), len(contenidos)) - 1
         return {lab_plans[0]["lab_id"]: contenidos[indice]}
+
+    def _guardar(**kw):
+        if guias is not None:
+            guias.append(kw.get("lab_guide") or "")
+        return f"p/labguide/lab-{kw['lab_id']}.md"
 
     modulo.generate_all_labs_batch = _generador_falso
     modulo._verify_and_refine_lab_guide = lambda guide, plan_, ctx, model_provider="bedrock": guide
     modulo._finalize_lab_markdown = lambda markdown, is_demo, is_spanish=True: markdown
     modulo.load_master_plan_from_s3 = lambda bucket, key: plan
-    modulo.save_lab_guide_to_s3 = lambda **kw: f"p/labguide/lab-{kw['lab_id']}.md"
+    modulo.save_lab_guide_to_s3 = _guardar
     modulo._lab_skip_if_exists_enabled = lambda: False
     modulo._find_existing_lab_guide_key = lambda bucket, project, lab_id: (
         (existentes or {}).get(lab_id)
@@ -1204,12 +1226,18 @@ def test_el_reintento_se_puede_desactivar_sin_cambiar_el_plan():
 
 
 def test_el_writer_con_reintento_desactivado_no_regenera_el_lab():
+    """REFERENTIAL_RETRY=0 no vuelve a llamar al modelo.
+
+    El xlsx que nadie entregó sí se incorpora: es un anexo determinista, no un
+    reintento. La guía que se guarda puede ejecutarse sola.
+    """
     plan = {"lab_plans": [_LAB_PLAN]}
+    guias = []
     anterior = os.environ.get("REFERENTIAL_RETRY")
     os.environ["REFERENTIAL_RETRY"] = "0"
     try:
         resultado, informes, contextos = _ejecutar_writer(
-            plan, [_LAB_CON_INVENTO], max_intentos=3
+            plan, [_LAB_CON_INVENTO], max_intentos=3, guias=guias
         )
     finally:
         if anterior is None:
@@ -1219,7 +1247,9 @@ def test_el_writer_con_reintento_desactivado_no_regenera_el_lab():
 
     assert resultado["statusCode"] == 200, resultado
     assert len(contextos) == 1, "REFERENTIAL_RETRY=0 no debe regenerar el laboratorio"
-    assert informes and informes[0]["ok"] is False
+    assert guias and "Anexo (datos ficticios)" in guias[0]
+    assert "Demanda_Historica.xlsx" in guias[0]
+    assert informes and informes[0]["ok"] is True, informes
 
 
 # --------------------------------------------------------------------------- #
@@ -1382,8 +1412,13 @@ def test_b2_control_un_laboratorio_anterior_o_el_propio_no_es_posterior():
     ) == []
 
 
-def test_el_writer_acepta_un_fichero_creado_en_el_laboratorio_anterior():
-    """Camino vivo de B3: el lote escribe el lab 2 y lee del S3 el lab 1 ya generado."""
+def test_el_writer_no_depende_del_csv_creado_en_el_laboratorio_anterior():
+    """Camino vivo: el csv del lab 1 no exime al lab 2.
+
+    El modelo tiene los reintentos para quitar la dependencia. Si el texto que
+    se acepta sigue abriendo ese csv, la guía lo trae en un anexo ficticio.
+    """
+    guias = []
     resultado, informes, contextos = _ejecutar_writer(
         _PLAN_DOS_LABS,
         [_LAB_QUE_ABRE_LO_DEL_LAB_ANTERIOR],
@@ -1393,11 +1428,22 @@ def test_el_writer_acepta_un_fichero_creado_en_el_laboratorio_anterior():
             "p/labguide/lab-01-01-01-preparar.md": _LAB_QUE_CREA_LA_ENTRADA,
         },
         existentes={"01-01-01": "p/labguide/lab-01-01-01-preparar.md"},
+        guias=guias,
     )
 
     assert resultado["statusCode"] == 200, resultado
-    assert len(contextos) == 1, "B3 debe evitar el reintento: el fichero lo creó el lab 1"
+    previo = contextos[0].get("_previous_lab_context") or ""
+    assert "Reuse the EXACT" not in previo
+    assert "Do NOT re-create" not in previo
+    assert not contextos[0].get("referential_correction")
+    assert len(contextos) == 3, "debe pedir corrección antes de anexar"
+    assert "ventas_limpias.csv" in (contextos[1].get("referential_correction") or "")
+    assert guias and "Anexo (datos ficticios)" in guias[0]
+    assert "ventas_limpias.csv" in guias[0]
+    assert "ficticios" in guias[0]
     assert informes and informes[0]["ok"] is True, informes
+    suelto = auditar_laboratorio(guias[0], fuentes=_FUENTES)
+    assert suelto["ok"] is True, suelto["violaciones"]
 
 
 def test_el_writer_reintenta_si_depende_de_la_salida_del_laboratorio_posterior():
@@ -1436,7 +1482,9 @@ def test_el_writer_registra_b2_sin_reintentar_si_el_interruptor_esta_apagado():
 
     assert resultado["statusCode"] == 200, resultado
     assert len(contextos) == 1, "REFERENTIAL_RETRY=0 no debe regenerar"
-    assert informes and informes[0]["total_b2"] == 1, informes
+    assert informes and informes[0]["total_b2"] == 0, informes
+    por_lab = informes[0]["por_laboratorio"]["01-01-01"]
+    assert "practica1_mape_sku.xlsx" in por_lab["creados"]
 
 
 # --------------------------------------------------------------------------- #
@@ -1701,6 +1749,28 @@ def test_b5_contradice_el_sistema_operativo_del_plan():
     b5 = [v for v in informe["violaciones"] if v["verificacion"] == "B5"]
     assert [v["valor"] for v in b5] == ["Windows"]
     assert b5[0]["confianza"] == "alta"
+
+def test_b5_un_os_alternativo_junto_al_declarado_no_contradice():
+    """MS-4018: «Windows 10/11 o macOS» con un plan que declara Windows."""
+    lab = "## Entorno\n| Sistema operativo | Windows 10/11 o macOS con navegador compatible |\n"
+    requisitos = requisitos_declarados(
+        [{"name": "Sistema operativo", "version": "Windows 10/11", "purpose": "equipo del alumno"}],
+        [],
+    )
+    informe = auditar_laboratorio(lab, fuentes="temario", requisitos_texto=requisitos)
+    assert not [v for v in informe["violaciones"] if v["verificacion"] == "B5"]
+
+
+def test_b5_un_os_distinto_sin_el_declarado_sigue_contradiciendo():
+    lab = "## Entorno\n| Sistema operativo | macOS 14 con navegador compatible (requisito) |\n"
+    requisitos = requisitos_declarados(
+        [{"name": "Sistema operativo", "version": "Windows 10/11", "purpose": "equipo del alumno"}],
+        [],
+    )
+    informe = auditar_laboratorio(lab, fuentes="temario", requisitos_texto=requisitos)
+    b5 = [v for v in informe["violaciones"] if v["verificacion"] == "B5"]
+    assert [v["valor"] for v in b5] == ["macOS"]
+
 
 def test_b5_contradice_la_version_de_una_herramienta():
     lab = "## Descripción\nEl entorno requiere Node 22.14.0 para ejecutar las pruebas.\n"
@@ -2648,6 +2718,73 @@ def test_b6_una_desviacion_pequena_no_marca():
     assert [v for v in informe["violaciones"] if v["verificacion"] == "B6"] == []
 
 
+def _lab_copilot_prosa(duracion, palabras_totales=3400, pasos=3):
+    """Laboratorio Copilot solo prosa, sin bloques de shell ni código."""
+    palabras_por_paso = max(
+        1, (palabras_totales - pasos * 175) // pasos
+    )
+    cabecera = (
+        f"# Lab 05-00-01: Copilot en Excel\n\n"
+        f"| **Duración** | {duracion} minutos |\n\n"
+    )
+    cuerpo = []
+    for paso in range(1, pasos + 1):
+        lectura = " ".join(f"t{j}" for j in range(palabras_por_paso))
+        cuerpo.extend(
+            [
+                f"### Paso {paso}: Analizar ventas con Copilot\n",
+                "**Objetivo:** Usar Copilot para resumir datos.\n",
+                "1. Abra el archivo compartido en Excel de escritorio.\n",
+                "2. Haga clic en Copilot en la cinta de opciones.\n",
+                f"3. Lea el contexto del escenario y siga las indicaciones.\n\n{lectura}\n",
+                "**Prompt para Copilot:**\n",
+                "```prompt\n",
+                "Resume las ventas por región y propone tres acciones de seguimiento.\n",
+                "```\n",
+                "**Verificación:** Copilot devuelve un resumen con al menos tres regiones.\n",
+            ]
+        )
+    return cabecera + "\n".join(cuerpo)
+
+
+def test_b6_cuenta_carga_gui_y_lectura_en_laboratorio_copilot():
+    lab = _lab_copilot_prosa(15, palabras_totales=3600)
+    carga = carga_de_laboratorio(lab)
+    assert carga["bloques"] == 0
+    assert carga["pasos"] == 3
+    assert carga["pasos_gui"] == 3
+    assert carga["prompts"] >= 3
+    assert carga["validaciones"] == 3
+    assert carga["minutos_lectura"] >= 17
+
+
+def test_b6_marca_un_copilot_prosa_que_solo_cabe_en_17_minutos_declarado_15():
+    """17 minutos solo de lectura no caben en 15 declarados (auditoría THOR, ítem 5)."""
+    lab = _lab_copilot_prosa(15, palabras_totales=3600)
+    informe = auditar_laboratorio(lab, "")
+    b6 = [v for v in informe["violaciones"] if v["verificacion"] == "B6"]
+    assert len(b6) == 1, informe["violaciones"]
+    assert b6[0]["confianza"] == "alta"
+    assert informe["duracion"]["minutos_lectura"] >= 17
+    assert informe["duracion"]["ok"] is False
+
+
+def test_b6_marca_el_caso_de_auditoria_10_minutos_y_17_de_lectura():
+    """Tres pasos Copilot sin cercas: antes B6 devolvía ok por falta de bloques."""
+    lab = _lab_copilot_prosa(10, palabras_totales=3600)
+    resultado = auditar_duracion(lab, 10)
+    assert resultado["ok"] is False
+    assert resultado["motivo"] != "sin pasos de acción suficientes para comparar"
+
+
+def test_b6_no_marca_un_copilot_prosa_que_cabe_en_lo_declarado():
+    lab = _lab_copilot_prosa(20, palabras_totales=2400)
+    informe = auditar_laboratorio(lab, "")
+    assert [v for v in informe["violaciones"] if v["verificacion"] == "B6"] == []
+    assert informe["duracion"]["minutos_lectura"] <= 14
+    assert informe["duracion"]["duracion_maxima"] == 26
+
+
 def test_el_mensaje_de_b6_pide_caber_en_lo_declarado_y_no_cambiar_la_duracion():
     """El reintento debe saber cuánto recortar, y que la duración no se toca.
 
@@ -2941,6 +3078,28 @@ def test_el_preflight_avisa_de_un_temario_sobre_comprometido():
     assert set(modulo["senales"]) == {"sobre_comprometido", "poco_tiempo"}
 
 
+def test_el_preflight_usa_los_minutos_del_plan_ya_rebalanceado():
+    """60 min declared against a 27 min practice budget warns until the plan is scaled."""
+    curso = {
+        "modules": [
+            {
+                "duration_minutes": 90,
+                "percent_practice": 30,
+                "lab_activities": [{"duration_minutes": 60}],
+            }
+        ]
+    }
+    laboratorios = [{"lab_id": "01-00-01"}]
+    crudo = preflight_duracion(curso, laboratorios)
+    assert crudo["modulos"][0]["por_laboratorio"] == 27.0
+    assert "sobre_comprometido" in crudo["modulos"][0]["senales"]
+    ajustado = preflight_duracion(curso, laboratorios, minutos_plan={"01": 27})
+    assert ajustado["modulos"][0]["senales"] == []
+    assert ajustado["avisos"] == 0
+    assert ajustado["modulos"][0]["pedido_temario"] == 60.0
+    assert ajustado["modulos"][0]["pedido_actividades"] == 27.0
+
+
 def test_el_preflight_no_avisa_de_un_temario_consistente():
     curso = {
         "modules": [
@@ -2987,7 +3146,11 @@ def test_el_preflight_registra_el_modulo_sin_porcentaje_de_practica():
 
 
 def test_el_planner_guarda_el_preflight_en_los_metadatos():
-    """Camino vivo: el handler real deja el aviso en el plan guardado."""
+    """Camino vivo: el pre-flight queda en el plan, ya con el presupuesto aplicado.
+
+    Nueve prácticas de 12 min en un módulo de 85,5 min de práctica no se generan:
+    el formato las reúne hasta que cada una tiene al menos 12 minutos.
+    """
     modulo = _cargar_modulo("strands_lab_planner", _CARPETA_PLANNER)
     outline = {
         "course": {
@@ -3023,9 +3186,18 @@ def test_el_planner_guarda_el_preflight_en_los_metadatos():
             ]
         },
     )
+    assert len(plan["lab_plans"]) == 7
+    assert sum(p["estimated_duration"] for p in plan["lab_plans"]) <= 85
     preflight = plan["metadata"]["preflight_duracion"]
-    assert preflight["avisos"] == 1, preflight
-    assert preflight["modulos"][0]["por_laboratorio"] == 9.5
+    assert preflight["antes"]["avisos"] == 1
+    assert "sobre_comprometido" in preflight["antes"]["modulos"][0]["senales"]
+    assert preflight["avisos"] == 0, preflight
+    assert preflight["modulos"][0]["laboratorios"] == 7
+    assert preflight["modulos"][0]["por_laboratorio"] >= 12
+    assert "poco_tiempo" not in preflight["modulos"][0]["senales"]
+    assert "sobre_comprometido" not in preflight["modulos"][0]["senales"]
+    assert preflight["gate"]["aplicado"] is True
+    assert plan["metadata"]["format_budget"]["ajustado"] is True
 
 
 def test_a2_marca_una_cantidad_cambiada():
@@ -3120,6 +3292,25 @@ def test_a2_el_plan_con_la_cantidad_correcta_no_marca():
     }
     informe = auditar_plan(plan, fuentes)
     assert [v for v in informe["violaciones"] if v["verificacion"] == "A2"] == []
+
+
+def test_a2_extrae_seis_fondos_en_revision_interna_ms_4019():
+    """§31.3: «revisión» y «comparativo» son sustantivos, no verbos de instrucción."""
+    fuentes = (
+        "En el contexto de CIBEST CAPITAL, una revisión interna de seis fondos "
+        "multiactivo ficticios."
+    )
+    lab = (
+        "## Contexto\n"
+        "Realiza un análisis comparativo de tres fondos multiactivo.\n\n"
+        "### Paso 1: Revisar\n```bash\nls\n```\n"
+    )
+    informe = auditar_laboratorio(lab, fuentes)
+    a2 = [v for v in informe["violaciones"] if v["verificacion"] == "A2"]
+    assert len(a2) == 1, informe["violaciones"]
+    assert a2[0]["esperado"] == 6
+    assert a2[0]["obtenido"] == 3
+    assert a2[0]["confianza"] == "alta"
 
 
 def test_a2_la_reconciliacion_copia_la_cantidad_del_temario():
@@ -3466,6 +3657,429 @@ def test_para_confirmar_no_es_un_marcador():
     assert confianzas["Datos_Financieros_Q4.xlsx"] == "alta"
 
 
+def test_caso_eml_y_sharepoint_sites_son_dependencias_no_declaradas():
+    """Ejemplo del audit: ``caso.eml`` y una ruta ``/sites/`` no pueden quedar invisibles."""
+    lab = (
+        "# Lab\n"
+        "### Paso 1: Abrir el correo\n"
+        "Abra el archivo caso.eml y revise el remitente.\n\n"
+        "### Paso 2: Abrir el libro en SharePoint\n"
+        "Abra el archivo /sites/CursoTHOR/Documentos/Ventas_MultiRegional_2024.xlsx "
+        "y revise las ventas.\n"
+    )
+    informe = auditar_laboratorio(lab, fuentes="")
+    valores = {v["valor"] for v in informe["violaciones"]}
+    assert "caso.eml" in valores, informe["violaciones"]
+    assert any("/sites/" in v.replace("\\", "/") for v in valores), valores
+    altas = [
+        v for v in informe["violaciones"]
+        if v.get("confianza") == "alta" and v.get("verificacion") == "B1"
+    ]
+    assert len(altas) >= 2, informe["violaciones"]
+
+
+def test_el_prompt_vivo_no_pide_reutilizar_el_laboratorio_anterior():
+    """El prompt compacto es el camino vivo. No puede ordenar reutilizar el lab anterior."""
+    modulo = _cargar_modulo("strands_lab_writer", _CARPETA_WRITER)
+    prompt = modulo._compact_single_lab_prompt(
+        _LAB_PLAN,
+        {"target_language": "Spanish (Español)"},
+        "",
+        "resumen del lab",
+        previous_lab_context_section=(
+            "CONTEXT FROM PREVIOUS LAB\n"
+            "Reuse the EXACT same database names\n"
+            "Do NOT re-create entities that already exist"
+        ),
+    )
+    assert "Reuse the EXACT" not in prompt
+    assert "Do NOT re-create" not in prompt
+    assert "CONTEXT FROM PREVIOUS LAB" not in prompt
+    assert "Anexo (datos ficticios)" in prompt
+    assert "run alone" in prompt
+    assert modulo._get_previous_lab_context("bucket", "p", "01-01-01") == ""
+
+    prompt_en = modulo._compact_single_lab_prompt(
+        _LAB_PLAN,
+        {"target_language": "English"},
+        "",
+        "lab summary",
+    )
+    assert "Annex (fictitious data)" in prompt_en
+    assert "Reuse the EXACT" not in prompt_en
+
+
+def test_el_anexo_inline_deja_excel_word_eml_csv_y_sharepoint_en_el_lab():
+    """Si el temario no entrega el fichero, la guía lo trae como datos ficticios."""
+    modulo = _cargar_modulo("strands_lab_writer", _CARPETA_WRITER)
+    lab = """# Lab
+### Paso 1: Abrir el correo
+Abra el archivo caso.eml y revise el remitente.
+
+### Paso 2: Abrir el libro
+Abra el archivo Ventas_MultiRegional_2024.xlsx y sume la columna de unidades.
+
+### Paso 3: Abrir la hoja
+Abra el archivo ventas_regionales.csv y filtre la region.
+
+### Paso 4: Abrir el documento
+Abra el archivo Politica_Vacaciones.docx y lea la nota.
+
+### Paso 5: Sitio de SharePoint
+Abra el material en /sites/CursoTHOR/MaterialCurso antes de continuar.
+
+### Paso 6: Libro en SharePoint
+Abra el archivo /sites/CursoTHOR/Documentos/Libro_SharePoint.xlsx y revise la hoja.
+"""
+    antes = auditar_laboratorio(lab, fuentes="")
+    assert antes["ok"] is False
+    despues = modulo.anexar_entradas_no_entregadas(lab, antes, is_spanish=True)
+    assert despues.count("## Anexo (datos ficticios)") == 1
+    for nombre in (
+        "caso.eml",
+        "Ventas_MultiRegional_2024.xlsx",
+        "ventas_regionales.csv",
+        "Politica_Vacaciones.docx",
+        "/sites/CursoTHOR/MaterialCurso",
+        "Libro_SharePoint.xlsx",
+    ):
+        assert nombre in despues, nombre
+    assert "ficticios" in despues
+    assert "From: aviso@ejemplo.test" in despues
+    informe = auditar_laboratorio(despues, fuentes="")
+    assert informe["ok"] is True, informe["violaciones"]
+    otra_vez = modulo.anexar_entradas_no_entregadas(despues, informe, is_spanish=True)
+    assert otra_vez == despues
+
+    base_en = "### Paso 1: Abrir el correo\nAbra el archivo caso.eml y revise el remitente.\n"
+    en_ingles = modulo.anexar_entradas_no_entregadas(
+        base_en, auditar_laboratorio(base_en, fuentes=""), is_spanish=False
+    )
+    assert "## Annex (fictitious data)" in en_ingles
+    assert auditar_laboratorio(en_ingles, fuentes="")["ok"] is True
+
+
+def test_el_anexo_incluye_la_salida_de_un_laboratorio_posterior():
+    """B2 is still detected, then a fictitious copy is inlined so the lab runs alone."""
+    informe = auditar_laboratorio(
+        _LAB_QUE_USA_LA_SALIDA_POSTERIOR,
+        fuentes=_FUENTES,
+        salidas_posteriores={"01-01-02": ["Practica1_MAPE_SKU.xlsx"]},
+    )
+    assert any(v["verificacion"] == "B2" for v in informe["violaciones"])
+    modulo = _cargar_modulo("strands_lab_writer", _CARPETA_WRITER)
+    despues = modulo.anexar_entradas_no_entregadas(
+        _LAB_QUE_USA_LA_SALIDA_POSTERIOR, informe, is_spanish=True
+    )
+    assert "Practica1_MAPE_SKU.xlsx" in despues
+    assert "Anexo (datos ficticios)" in despues
+    cerrado = auditar_laboratorio(
+        despues,
+        fuentes=_FUENTES,
+        salidas_posteriores={"01-01-02": ["Practica1_MAPE_SKU.xlsx"]},
+    )
+    assert not any(v["verificacion"] == "B2" for v in cerrado["violaciones"])
+
+
+def test_el_anexo_no_repite_un_fichero_que_el_temario_entrega():
+    modulo = _cargar_modulo("strands_lab_writer", _CARPETA_WRITER)
+    lab = "### Paso 1: Abrir\nAbra el archivo datos_ventas.xlsx y revise las columnas.\n"
+    informe = auditar_laboratorio(lab, fuentes=_FUENTES)
+    assert informe["ok"] is True, informe["violaciones"]
+    assert modulo.anexar_entradas_no_entregadas(lab, informe, is_spanish=True) == lab
+
+
+def test_el_writer_no_acepta_un_fichero_de_otro_laboratorio_como_entrada():
+    """B3c ya no satisface una entrada que el alumno no tiene en este capítulo."""
+    lab_previo = "# Lab 01-01-01: Preparar\n\n### Paso 1: Crear el script\ncat > preparar_datos.py\n"
+    lab_actual = (
+        "# Lab 01-01-02: Revisar\n\n### Paso 1: Abrir el script\n"
+        "Abra el archivo preparar_datos.py y revise las funciones.\n"
+    )
+    guias = []
+    resultado, informes, contextos = _ejecutar_writer(
+        _PLAN_DOS_LABS,
+        [lab_actual],
+        max_intentos=1,
+        lab_ids=["01-01-02"],
+        objetos={"p/labguide/lab-01-01-01-preparar.md": lab_previo},
+        existentes={"01-01-01": "p/labguide/lab-01-01-01-preparar.md"},
+        guias=guias,
+    )
+    assert resultado["statusCode"] == 200, resultado
+    assert "Reuse the EXACT" not in (contextos[0].get("_previous_lab_context") or "")
+    assert informes and informes[0]["ok"] is False, informes
+    valores = [
+        v["valor"]
+        for r in informes[0]["por_laboratorio"].values()
+        for v in r["violaciones"]
+    ]
+    assert "preparar_datos.py" in valores, valores
+    assert guias and "Anexo (datos ficticios)" not in guias[0]
+
+_TEMARIO_CIBEST = (
+    "En el contexto de CIBEST CAPITAL, una revisión interna de seis fondos "
+    "multiactivo. El escenario se sitúa en El Salvador.\n"
+    "La práctica no debe incluir recomendaciones de inversión.\n"
+    "Entregable: Presentación ejecutiva\n"
+)
+
+
+def _a2e(informe):
+    return [v for v in informe["violaciones"] if v.get("verificacion") == "A2e"]
+
+
+def test_a2e_cibest_no_puede_ser_northstar():
+    """The syllabus company is kept. Northstar Digital is a replacement, not a new heading."""
+    lab = (
+        "## Descripción General\n"
+        "En el contexto de Northstar Digital, el estudiante compara los fondos.\n\n"
+        "### Paso 1: Revisar\n"
+        "1. Anote el nombre de la empresa y el país del caso.\n"
+        "El escenario se sitúa en El Salvador. No incluya recomendaciones de inversión.\n"
+        "El cierre es la Presentación ejecutiva.\n"
+    )
+    informe = auditar_laboratorio(lab, _TEMARIO_CIBEST)
+    a2e = _a2e(informe)
+    assert len(a2e) == 1, a2e
+    assert a2e[0]["confianza"] == "alta"
+    assert a2e[0]["tipo"] == "entidad"
+    assert a2e[0]["esperado"] == "CIBEST CAPITAL"
+    assert a2e[0]["obtenido"] == "Northstar Digital"
+    assert a2e[0]["detalle"] == "reemplazo"
+    assert {"valor", "tipo", "inicio", "confianza", "verificacion"} <= set(a2e[0])
+
+
+def test_a2e_el_salvador_no_puede_ser_spain_ni_la_ue():
+    """A declared country is not rewritten as Spain or the EU."""
+    lab = (
+        "## Descripción General\n"
+        "En el contexto de CIBEST CAPITAL. El escenario se sitúa en Spain / EU "
+        "y la operación cubre la Unión Europea.\n\n"
+        "### Paso 1: Revisar\n"
+        "1. Anote la sede. No incluya recomendaciones de inversión.\n"
+        "Entregue la Presentación ejecutiva.\n"
+    )
+    informe = auditar_laboratorio(lab, _TEMARIO_CIBEST)
+    lugares = [v for v in _a2e(informe) if v["tipo"] == "lugar"]
+    assert len(lugares) == 1, _a2e(informe)
+    assert lugares[0]["confianza"] == "alta"
+    assert lugares[0]["esperado"] == "El Salvador"
+    assert "Spain" in lugares[0]["obtenido"]
+    assert "EU" in lugares[0]["obtenido"] or "Unión Europea" in lugares[0]["obtenido"]
+    assert all(v["esperado"] != "CIBEST CAPITAL" or v["detalle"] != "reemplazo" for v in _a2e(informe))
+
+
+def test_a2e_el_nombre_igual_no_marca():
+    """Title case and a different name inside a code fence are still the syllabus name."""
+    lab = (
+        "## Descripción General\n"
+        "En el contexto de Cibest Capital, el escenario se sitúa en El Salvador.\n"
+        "No incluya recomendaciones de inversión.\n"
+        "El cierre es la Presentación ejecutiva.\n\n"
+        "### Paso 1: Anotar\n"
+        "1. Lea el nombre.\n"
+        "```text\n"
+        "Northstar Digital opera en España.\n"
+        "```\n"
+    )
+    informe = auditar_laboratorio(lab, _TEMARIO_CIBEST)
+    assert _a2e(informe) == []
+
+
+def test_a2e_no_marca_frases_capitalizadas_sueltas():
+    """§32: Salida Esperada, Microsoft Edge, Copilot Studio and Carlos Mendoza are not entities.
+
+    The syllabus never declares them. A guide full of those strings is clean.
+    """
+    temario = """
+course:
+  title: "Copilot para productividad"
+  description: "Use Microsoft Edge y Copilot Studio en un seminario."
+  El curso menciona España como ejemplo de formato de fecha.
+  «Microsoft Edge» «Copilot Studio» «Salida Esperada» «Nivel Bloom»
+"""
+    lab = (
+        "## Descripción General\n"
+        "Abra Microsoft Edge y Copilot Studio. Carlos Mendoza revisa el Nivel Bloom.\n"
+        "**Salida Esperada:** una tabla. Equipo Intel Core i7.\n"
+        "Northstar Digital aparece en un párrafo sin rol declarado.\n\n"
+        "### Paso 1: Abrir\n"
+        "1. Abra el navegador.\n"
+    )
+    anclajes = extraer_anclajes(temario)
+    nombres = [e["nombre"] for e in anclajes["entidades"]]
+    assert "Microsoft Edge" in nombres
+    assert "Copilot Studio" in nombres
+    assert "España" not in nombres
+    assert "Salida Esperada" not in nombres
+    assert anclajes["prohibiciones"] == []
+    informe = auditar_laboratorio(lab, temario)
+    assert _a2e(informe) == [], _a2e(informe)
+
+
+def test_a2e_prohibicion_no_debe_incluir():
+    """A syllabus 'no debe incluir' is a finding only when the guide affirms it."""
+    temario = "La práctica no debe incluir recomendaciones de inversión."
+    prohibida = (
+        "## Descripción General\n"
+        "Redacte la recomendación de inversión para el comité.\n\n"
+        "### Paso 1: Redactar\n"
+        "1. Escriba la recomendación y guárdela.\n"
+    )
+    cumplida = (
+        "## Descripción General\n"
+        "No incluya recomendaciones de inversión en el informe.\n\n"
+        "### Paso 1: Revisar\n"
+        "1. Lea la política del caso.\n"
+    )
+    mala = auditar_laboratorio(prohibida, temario)
+    hits = [v for v in _a2e(mala) if v["detalle"] == "prohibicion"]
+    assert len(hits) == 1, _a2e(mala)
+    assert hits[0]["confianza"] == "alta"
+    assert "recomendaciones de inversión" in hits[0]["valor"]
+    assert _a2e(auditar_laboratorio(cumplida, temario)) == []
+    assert extraer_anclajes("El alumno no debe ser breve.")["prohibiciones"] == []
+
+
+def test_a2e_entregable_omitido():
+    """A deliverable the syllabus names, with no filename, must still appear."""
+    temario = "Entregables: Idea Coach; Presentación ejecutiva\n"
+    omitida = (
+        "## Descripción General\n"
+        "El cierre usa Idea Coach para bosquejar el mensaje.\n\n"
+        "### Paso 1: Bosquejar\n"
+        "1. Abra la herramienta y anote tres ideas.\n"
+    )
+    completa = (
+        "## Descripción General\n"
+        "Produzca Idea Coach y la Presentación ejecutiva.\n\n"
+        "### Paso 1: Cerrar\n"
+        "1. Guarde ambos resultados.\n"
+    )
+    hallazgos = _a2e(auditar_laboratorio(omitida, temario))
+    assert len(hallazgos) == 1, hallazgos
+    assert hallazgos[0]["tipo"] == "entregable"
+    assert hallazgos[0]["confianza"] == "alta"
+    assert hallazgos[0]["esperado"] == "Presentación ejecutiva"
+    assert _a2e(auditar_laboratorio(completa, temario)) == []
+
+
+def test_a2e_comillas_parentesis_y_yaml_fijan_el_nombre():
+    citado = extraer_anclajes('El cliente del caso es «CIBEST CAPITAL».')
+    assert [e["nombre"] for e in citado["entidades"]] == ["CIBEST CAPITAL"]
+    parentesis = extraer_anclajes('title: "Preparación (CIBEST CAPITAL)"')
+    assert [e["nombre"] for e in parentesis["entidades"]] == ["CIBEST CAPITAL"]
+    yaml = extraer_anclajes('empresa: "CIBEST CAPITAL"\npaís: El Salvador\n')
+    roles = {e["rol"]: e["nombre"] for e in yaml["entidades"]}
+    assert roles["organizacion"] == "CIBEST CAPITAL"
+    assert roles["lugar"] == "El Salvador"
+
+
+def test_a2e_mensaje_de_correccion_nombra_la_entidad():
+    lab = (
+        "## Descripción General\n"
+        "En el contexto de Northstar Digital.\n\n"
+        "### Paso 1: Revisar\n"
+        "1. Lea el caso.\n"
+    )
+    informe = auditar_laboratorio(lab, "En el contexto de CIBEST CAPITAL.")
+    mensaje = mensaje_de_correccion(informe["violaciones"], "lab")
+    assert "CIBEST CAPITAL" in mensaje
+    assert "Northstar Digital" in mensaje
+    assert "temario" in mensaje
+
+
+def test_el_prompt_del_lab_fija_las_entidades_del_temario():
+    """Live compact prompt: the lock is injected from the syllabus, and absent without one."""
+    modulo = _cargar_modulo("strands_lab_writer", _CARPETA_WRITER)
+    prompt = modulo._compact_single_lab_prompt(
+        _lab_de_prueba(),
+        {
+            "target_language": "Spanish (Español)",
+            "syllabus_text": _TEMARIO_CIBEST,
+        },
+        "",
+        "resumen del lab",
+    )
+    assert "ENTIDADES BLOQUEADAS" in prompt
+    assert "CIBEST CAPITAL" in prompt
+    assert "El Salvador" in prompt
+    assert "Presentación ejecutiva" in prompt
+    assert "recomendaciones de inversión" in prompt
+    assert "aunque el plan use un nombre distinto" in prompt
+
+    vacio = modulo._compact_single_lab_prompt(
+        _lab_de_prueba(),
+        {"target_language": "Spanish (Español)"},
+        "",
+        "resumen del lab",
+    )
+    assert "ENTIDADES BLOQUEADAS" not in vacio
+
+    ingles = modulo._compact_single_lab_prompt(
+        _lab_de_prueba(),
+        {"target_language": "English", "syllabus_text": _TEMARIO_CIBEST},
+        "",
+        "resumen del lab",
+    )
+    assert "LOCKED ENTITIES" in ingles
+    assert "CIBEST CAPITAL" in ingles
+
+
+_LAB_QUE_RENONBRA_EL_ESCENARIO = """# Lab 01-01-01: Analizar fondos
+
+## Descripcion General
+En el contexto de Northstar Digital. El escenario se sitúa en Spain / EU.
+Redacte la recomendación de inversión del comité.
+
+### Paso 1: Revisar
+**Objective:** Leer el caso.
+**Instructions:**
+1. Anote la empresa y el país que usa la guía.
+**Expected output:** El nombre anotado.
+**Verification:** El nombre coincide con el enunciado.
+"""
+
+_LAB_QUE_RESPETA_EL_ESCENARIO = """# Lab 01-01-01: Analizar fondos
+
+## Descripcion General
+En el contexto de CIBEST CAPITAL. El escenario se sitúa en El Salvador.
+No incluya recomendaciones de inversión.
+El cierre es la Presentación ejecutiva.
+
+### Paso 1: Revisar
+**Objective:** Leer el caso.
+**Instructions:**
+1. Anote la empresa y el país que declara el temario.
+**Expected output:** El nombre anotado.
+**Verification:** El nombre coincide con el enunciado.
+"""
+
+
+def test_el_writer_reintenta_si_la_guia_renombra_el_escenario():
+    """Live handler: a renamed syllabus entity is a high-confidence finding and a retry."""
+    resultado, informes, contextos = _ejecutar_writer(
+        {"lab_plans": [_LAB_PLAN]},
+        [_LAB_QUE_RENONBRA_EL_ESCENARIO, _LAB_QUE_RESPETA_EL_ESCENARIO],
+        max_intentos=3,
+        objetos={"p/outline.yaml": _TEMARIO_CIBEST},
+    )
+    assert resultado["statusCode"] == 200, resultado
+    assert len(contextos) == 2, "el writer debió reintentar al sustituir la entidad"
+    assert "CIBEST CAPITAL" in (contextos[0].get("syllabus_text") or "")
+    correccion = contextos[1].get("referential_correction") or ""
+    assert "CIBEST CAPITAL" in correccion
+    assert "El Salvador" in correccion
+    assert informes, "no se escribió el informe"
+    finales = [
+        v
+        for v in informes[0]["por_laboratorio"]["01-01-01"]["violaciones"]
+        if v.get("verificacion") == "A2e"
+    ]
+    assert finales == [], finales
+
+
 def test_una_plantilla_completar_no_exime():
     """`[COMPLETAR]` es un hueco que rellena el alumno, no una marca de confirmación
     para el instructor: no puede exonerar el fichero de la misma tabla."""
@@ -3479,6 +4093,417 @@ def test_una_plantilla_completar_no_exime():
     )
     informe = auditar_laboratorio(lab, "")
     assert informe["marcados"] == []
+
+
+def test_el_anexo_incluye_un_fichero_de_un_laboratorio_posterior():
+    """A file a later lab produces is inlined so this lab still runs alone."""
+    modulo = _cargar_modulo("strands_lab_writer", _CARPETA_WRITER)
+    lab = (
+        "# Lab\n"
+        "### Paso 1: Abrir\n"
+        "Abra el archivo informe_final.xlsx antes de continuar.\n"
+    )
+    informe = auditar_laboratorio(
+        lab,
+        fuentes="",
+        salidas_posteriores={"02-00-01": ["informe_final.xlsx"]},
+    )
+    assert any(v.get("verificacion") == "B2" and v.get("confianza") == "alta" for v in informe["violaciones"])
+    despues = modulo.anexar_entradas_no_entregadas(lab, informe, is_spanish=True)
+    assert "informe_final.xlsx" in despues
+    assert "Anexo (datos ficticios)" in despues
+
+
+def test_a2e_nombre_sin_etiqueta_se_bloquea_y_se_repara():
+    """An unlabeled company and country in the syllabus are locked like labeled ones."""
+    temario = "CIBEST CAPITAL opera desde El Salvador con seis fondos."
+    lab = (
+        "## Descripción General\n"
+        "En el contexto de Northstar Digital, el escenario se sitúa en Spain.\n\n"
+        "### Paso 1: Revisar\n"
+        "1. Abra el comparativo.\n"
+    )
+    nombres = {e["rol"]: e["nombre"] for e in extraer_anclajes(temario)["entidades"]}
+    assert nombres.get("organizacion") == "CIBEST CAPITAL"
+    assert nombres.get("lugar") == "El Salvador"
+    informe = auditar_laboratorio(lab, temario, temario=temario)
+    hallazgos = _a2e(informe)
+    assert hallazgos, hallazgos
+    assert any(h["confianza"] == "alta" for h in hallazgos)
+    reparada = reparar_anclajes_en_guia(lab, temario)
+    assert "CIBEST CAPITAL" in reparada
+    assert "El Salvador" in reparada
+
+
+def test_b5_compara_el_sistema_con_el_temario():
+    """An OS the plan invented still fails when the syllabus names another one."""
+    temario = "La práctica se hace en Windows."
+    lab = (
+        "## Entorno\n"
+        "Requisitos: instale Ubuntu y ejecute los comandos siguientes.\n\n"
+        "### Paso 1: Instalar\n"
+        "1. Instale Ubuntu.\n"
+    )
+    plan = "software: Ubuntu 22.04"
+    informe = auditar_requisitos(lab, plan, temario=temario)
+    assert any(item["tipo"] == "os_temario" for item in informe["contradicciones"]), informe
+    reparada = reparar_requisitos_contra_temario(lab, temario)
+    assert "Ubuntu" not in reparada
+    assert "Windows" in reparada or "windows" in reparada.lower()
+    sin_so = "La práctica usa el navegador."
+    solo_aviso = auditar_requisitos(lab, plan, temario=sin_so)
+    assert any(item["tipo"] == "os_temario" for item in solo_aviso["ampliaciones"])
+    assert solo_aviso["contradicciones"] == [] or all(
+        item["tipo"] != "os_temario" for item in solo_aviso["contradicciones"]
+    )
+
+
+def test_un_fichero_derivado_de_cibest_no_rompe_la_integridad():
+    """QA3: CIBEST_Fondos_Multiactivo_Lab.xlsx is the locked org, not an invented file."""
+    lab = (
+        "### Paso 1: Abrir\n"
+        "1. Abra `CIBEST_Fondos_Multiactivo_Lab.xlsx` y confirme los seis fondos.\n"
+        "El escenario se sitúa en El Salvador.\n"
+    )
+    informe = auditar_laboratorio(lab, _TEMARIO_CIBEST, temario=_TEMARIO_CIBEST)
+    assert not any("CIBEST_Fondos" in str(v.get("valor")) for v in informe["violaciones"]), informe["violaciones"]
+    ajeno = lab.replace("CIBEST_Fondos_Multiactivo_Lab.xlsx", "Northstar_Fondos.xlsx")
+    marcado = auditar_laboratorio(ajeno, _TEMARIO_CIBEST, temario=_TEMARIO_CIBEST)
+    assert any("Northstar_Fondos.xlsx" in str(v.get("valor")) for v in marcado["violaciones"])
+
+
+def test_la_reparacion_no_escribe_la_frase_meta_del_temario():
+    """QA3: six locked names must not become six student-facing meta sentences."""
+    temario = "El instructor muestra Agent Builder y Copilot Studio en la sesión."
+    lab = "## Descripcion General\n\n### Paso 1: Abrir\n1. Abra la aplicación.\n"
+    os.environ.pop("A2E_INLINE", None)
+    reparada = reparar_anclajes_en_guia(lab, temario)
+    assert "El temario fija este nombre" not in reparada
+    assert "The syllabus fixes this name" not in reparada
+    assert reparada.count("Esta práctica usa") <= 1
+    os.environ["A2E_INLINE"] = "0"
+    try:
+        antigua = reparar_anclajes_en_guia(lab, temario)
+    finally:
+        os.environ.pop("A2E_INLINE", None)
+    if "Agent Builder" in antigua or "Copilot Studio" in antigua:
+        assert "El temario fija este nombre" in antigua or "Esta práctica usa" in reparada
+
+
+def test_a2e_un_producto_o_un_fichero_derivado_no_es_un_reemplazo():
+    """MS-4019: Power Platform and CIBEST_CAPITAL_fondos.xlsx are not a new company."""
+    lab = (
+        "## Descripción General\n"
+        "En el contexto de Power Platform, abra el panel Copilot y el archivo "
+        "`CIBEST_CAPITAL_fondos.xlsx`.\n\n"
+        "### Paso 1: Abrir\n"
+        "1. Abra el panel y confirme los seis fondos.\n"
+        "El escenario se sitúa en El Salvador. No incluya recomendaciones de inversión.\n"
+        "Entregue la Presentación ejecutiva.\n"
+    )
+    informe = auditar_laboratorio(lab, _TEMARIO_CIBEST)
+    reemplazos = [v for v in _a2e(informe) if v.get("detalle") == "reemplazo"]
+    assert reemplazos == [], reemplazos
+    assert not any(v.get("esperado") == "CIBEST CAPITAL" and v.get("detalle") == "omision" for v in _a2e(informe))
+
+
+def test_a2e_un_cambio_de_empresa_sigue_marcado():
+    lab = (
+        "## Descripción General\n"
+        "En el contexto de Northstar Digital, el escenario se sitúa en Spain.\n\n"
+        "### Paso 1: Revisar\n"
+        "1. Anote la sede. No incluya recomendaciones de inversión.\n"
+        "Entregue la Presentación ejecutiva.\n"
+    )
+    informe = auditar_laboratorio(lab, _TEMARIO_CIBEST)
+    assert any(
+        v.get("esperado") == "CIBEST CAPITAL" and v.get("detalle") == "reemplazo" and "Northstar" in v.get("obtenido", "")
+        for v in _a2e(informe)
+    )
+    assert any(v.get("esperado") == "El Salvador" and v.get("detalle") == "reemplazo" for v in _a2e(informe))
+
+
+def test_inyectar_la_organizacion_que_el_plan_tiene_y_la_guia_no():
+    """Lab 02-00-01 kept seis fondos and dropped CIBEST CAPITAL. The plan still has it."""
+    lab = (
+        "## Descripción General\n"
+        "El escenario consta de seis fondos multiactivo.\n\n"
+        "### Paso 1: Revisar\n"
+        "1. Cuente los fondos.\n"
+    )
+    plan = "En el contexto de CIBEST CAPITAL. El escenario se sitúa en El Salvador. " * 3
+    os.environ.pop("ORG_NAME_INJECT", None)
+    nuevo, avisos = inyectar_organizacion_y_pais(lab, "", plan, en_espanol=True)
+    assert "CIBEST CAPITAL" in nuevo
+    assert "El Salvador" in nuevo
+    assert "El escenario de esta práctica es CIBEST CAPITAL, en El Salvador." in nuevo
+    assert "seis fondos" in nuevo
+    assert avisos == []
+    os.environ["ORG_NAME_INJECT"] = "0"
+    try:
+        igual, vacio = inyectar_organizacion_y_pais(lab, _TEMARIO_CIBEST, plan)
+        assert igual == lab
+        assert vacio == []
+    finally:
+        os.environ.pop("ORG_NAME_INJECT", None)
+    vacio_md, fallo = inyectar_organizacion_y_pais("", _TEMARIO_CIBEST, "")
+    assert vacio_md == ""
+    assert fallo and fallo[0]["confianza"] == "baja"
+    renombrado, _avisos = inyectar_organizacion_y_pais(
+        _LAB_QUE_RENONBRA_EL_ESCENARIO, _TEMARIO_CIBEST, ""
+    )
+    assert "CIBEST CAPITAL" not in renombrado
+    assert "Northstar Digital" in renombrado
+
+
+def test_a2_no_confunde_24_meses_con_otra_cantidad():
+    """QA2: 24 meses de horizonte y 3 meses de la serie are different facts."""
+    fuentes = "El horizonte de inversion del fondo es de 24 meses."
+    lab = (
+        "## Descripcion General\n"
+        "Revise los ultimos 3 meses de la serie de rendimientos.\n\n"
+        "### Paso 1: Revisar\n"
+        "1. Anote el periodo.\n"
+    )
+    os.environ.pop("A2_CONTEXT", None)
+    informe = auditar_laboratorio(lab, fuentes)
+    assert [v for v in informe["violaciones"] if v.get("verificacion") == "A2"] == []
+    fuentes_hecho = "Hay 24 indicadores de riesgo en el tablero."
+    lab_otro = (
+        "## Descripcion General\n"
+        "El informe lista 3 indicadores de rendimiento.\n\n"
+        "### Paso 1: Revisar\n"
+        "1. Cuente los indicadores.\n"
+    )
+    informe_otro = auditar_laboratorio(lab_otro, fuentes_hecho)
+    assert [v for v in informe_otro["violaciones"] if v.get("verificacion") == "A2"] == []
+    mismo = auditar_laboratorio(
+        "## Descripcion General\nEl escenario tiene tres fondos de inversion.\n\n"
+        "### Paso 1: Revisar\n1. Cuente.\n",
+        "El escenario del curso tiene seis fondos de inversion.",
+    )
+    assert any(v.get("verificacion") == "A2" and v.get("esperado") == 6 for v in mismo["violaciones"])
+
+
+def test_b5_senala_una_herramienta_que_el_temario_no_nombra():
+    temario = "Use el navegador de Microsoft 365."
+    lab = (
+        "## Entorno\n"
+        "Requisitos: abra PowerShell y ejecute el script.\n\n"
+        "### Paso 1: Ejecutar\n"
+        "1. Abra PowerShell.\n"
+    )
+    informe = auditar_requisitos(lab, "Windows", temario=temario)
+    assert any(item["tipo"] == "herramienta_temario" for item in informe["ampliaciones"]), informe
+
+
+def _plan_con_ficheros(scope="", prerequisitos=(), consideraciones=()):
+    return {
+        "lab_plans": [{**_LAB_PLAN, "scope": scope, "prerequisites": list(prerequisitos)}],
+        "special_considerations": list(consideraciones),
+    }
+
+
+def test_a1_acepta_ficheros_ficticios_lab_que_declara_el_plan():
+    plan = _plan_con_ficheros(
+        scope="Usar CIBEST_Procedimiento_Vinculacion_Lab.docx y CIBEST_FAQ_Vinculacion_Lab.docx",
+        prerequisitos=["Crear CIBEST_Fondos_Multiactivo_Lab.xlsx antes del laboratorio"],
+    )
+    informe = auditar_plan(plan, _FUENTES)
+    assert informe["ok"], informe["violaciones"]
+
+
+def test_a1_sigue_marcando_ficheros_inventados_fuera_del_patron_lab():
+    plan = _plan_con_ficheros(scope="Abrir Northstar_Fondos.xlsx")
+    informe = auditar_plan(plan, _FUENTES)
+    assert any(v["valor"] == "Northstar_Fondos.xlsx" for v in informe["violaciones"]), informe
+    # un *_Lab fuera de lab_plans[n] y de special_considerations no se acepta por el patron
+    plan = {**_plan_con_ficheros(), "overall_objectives": ["Guardar Informe_Final_Lab.xlsx"]}
+    informe = auditar_plan(plan, _FUENTES)
+    assert any(v["valor"] == "Informe_Final_Lab.xlsx" for v in informe["violaciones"]), informe
+
+
+def test_plan_fictitious_files_ok_cero_restaura_el_comportamiento_anterior():
+    plan = _plan_con_ficheros(scope="Usar Casos_Especiales_Lab.docx")
+    os.environ["PLAN_FICTITIOUS_FILES_OK"] = "0"
+    try:
+        informe = auditar_plan(plan, _FUENTES)
+    finally:
+        os.environ.pop("PLAN_FICTITIOUS_FILES_OK", None)
+    assert any(v["valor"] == "Casos_Especiales_Lab.docx" for v in informe["violaciones"]), informe
+    assert auditar_plan(plan, _FUENTES)["ok"]
+
+
+# --------------------------------------------------------------------------- #
+# QA6 (30/11/2026): A1 en special_considerations, A2e con siglas, reparación
+# --------------------------------------------------------------------------- #
+
+_QA6 = os.path.join(_HERE, "test_data", "qa6")
+
+
+def _qa6(nombre):
+    with open(os.path.join(_QA6, nombre), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def test_a1_acepta_fondo_a_a_f_declarado_en_special_considerations_del_plan_qa6():
+    """QA6: «Fondo_A.csv a Fondo_F.csv» en special_considerations dejó ok:false."""
+    import yaml
+    from manual_context import flatten_to_text
+
+    fuentes = flatten_to_text(yaml.safe_load(_qa6("outline.yaml")))
+    plan = json.loads(_qa6("plan_special.json"))
+    informe = auditar_plan(plan, fuentes)
+    assert informe["ok"], informe["violaciones"]
+    os.environ["PLAN_FICTITIOUS_FILES_OK"] = "0"
+    try:
+        antes = auditar_plan(plan, fuentes)
+    finally:
+        os.environ.pop("PLAN_FICTITIOUS_FILES_OK", None)
+    assert {v["valor"] for v in antes["violaciones"]} == {"Fondo_A.csv", "Fondo_F.csv"}, antes
+
+
+def test_a1_fichero_con_id_acepta_rangos_y_rechaza_lo_no_declarado():
+    from referent_check import _fichero_con_id_del_temario as con_id
+
+    fuentes = "Seis fondos multiactivo denominados Fondo A-F y al menos 24 meses."
+    assert con_id("Fondo_A.csv", fuentes) and con_id("Fondo_C.csv", fuentes)
+    assert con_id("Fondo_F.csv", fuentes)
+    assert not con_id("Fondo_G.csv", fuentes)
+    assert not con_id("Cartera_A.csv", fuentes)
+    assert con_id("Fondo_B.csv", "Los fondos A a D se comparan")
+    assert not con_id("Fondo_E.csv", "Los fondos A a D se comparan")
+    assert con_id("Fondo_3.csv", "Fondos 1 al 6 del portafolio")
+    assert con_id("Fondo_2.csv", "Revisar el Fondo 2 completo")
+
+
+def test_a1_ficheros_inventados_siguen_marcados_en_special_considerations():
+    plan = {
+        "special_considerations": [
+            "ARCHIVOS DE INSUMO: Northstar_Fondos.xlsx y Fondo_G.csv para el laboratorio."
+        ]
+    }
+    fuentes = "Los fondos A a D se comparan durante 24 meses."
+    valores = {v["valor"] for v in auditar_plan(plan, fuentes)["violaciones"]}
+    assert "Northstar_Fondos.xlsx" in valores and "Fondo_G.csv" in valores, valores
+
+
+def test_a1_acepta_lab_en_cualquier_campo_de_lab_plans_y_en_special_considerations():
+    plan = {
+        "lab_plans": [{**_LAB_PLAN, "objectives": ["Cargar CIBEST_Casos_Lab.docx"]}],
+        "special_considerations": ["Preparar CIBEST_Matriz_Lab.xlsx antes de la sesion"],
+    }
+    assert auditar_plan(plan, _FUENTES)["ok"], auditar_plan(plan, _FUENTES)["violaciones"]
+
+
+def test_a2e_las_siglas_y_formas_normalizadas_cuentan_como_presentes():
+    from referent_check import _alias_presente as alias
+
+    assert alias("Columna Exposicion_EEUU_% del archivo", "Estados Unidos")
+    assert alias("Operaciones en EE.UU. y Europa", "Estados Unidos")
+    assert alias("clientes de USA", "Estados Unidos")
+    assert alias("El proceso KYC de la mesa", "Know Your Customer")
+    assert alias("Revisión AML periódica", "Anti-Money Laundering")
+    assert not alias("Operaciones en México", "Estados Unidos")
+    assert not alias("Proceso de vinculación", "Know Your Customer")
+    os.environ["A2E_ALIASES"] = "0"
+    try:
+        assert not alias("Exposicion_EEUU_%", "Estados Unidos")
+    finally:
+        os.environ.pop("A2E_ALIASES", None)
+
+
+def test_a2e_qa6_02_00_01_estados_unidos_con_eeuu_ya_no_es_hallazgo():
+    """QA6: la guía usa Exposicion_EEUU_% y dejaba el lab en needs_review."""
+    from referent_check import auditar_anclajes
+    temario, lab = _qa6("outline.yaml"), _qa6("lab-02-00-01.md")
+    assert auditar_anclajes(temario, lab) == []
+    os.environ["A2E_ALIASES"] = "0"
+    try:
+        antes = [v["esperado"] for v in auditar_anclajes(temario, lab)]
+    finally:
+        os.environ.pop("A2E_ALIASES", None)
+    assert antes == ["Estados Unidos"], antes
+
+
+def test_a2e_qa6_03_00_02_la_reparacion_reinserta_el_termino_sin_dañar_la_guia():
+    """QA6: Know Your Customer «sustituido» por CIBEST CAPITAL; el antiguo reemplazo
+    habría cambiado el nombre de la organización por el término."""
+    from referent_check import auditar_anclajes
+    temario, lab = _qa6("outline.yaml"), _qa6("lab-03-00-02.md")
+    antes = {v["esperado"] for v in auditar_anclajes(temario, lab) if v["confianza"] == "alta"}
+    assert {"Estados Unidos", "Know Your Customer"} <= antes, antes
+    reparada = reparar_anclajes_en_guia(lab, temario)
+    assert auditar_anclajes(temario, reparada) == []
+    assert reparada.count("CIBEST CAPITAL") == lab.count("CIBEST CAPITAL")
+    # The one sentence sits in the introduction now, not at the end of the guide.
+    frase = [l for l in reparada.split("\n") if l.startswith("Esta práctica usa")]
+    assert len(frase) == 1, frase
+    assert reparada.replace(frase[0] + "\n", "").replace("\n\n\n", "\n\n").rstrip() == lab.rstrip()
+    assert reparada.count("Esta práctica usa") == 1
+    os.environ["A2E_REINSERT"] = "0"
+    try:
+        sin = reparar_anclajes_en_guia(lab, temario)
+    finally:
+        os.environ.pop("A2E_REINSERT", None)
+    assert sin.count("CIBEST CAPITAL") < lab.count("CIBEST CAPITAL")
+
+
+def test_a2e_la_reparacion_escribe_una_sola_frase_aunque_ya_exista_otra():
+    """QA7: una frase concisa; si el modelo ya escribió una, no se añade una segunda."""
+    lab = (
+        "## Descripción General\n"
+        "En el contexto de CIBEST CAPITAL se revisan fondos.\n\n"
+        "### Paso 1: Revisar\n"
+        "1. Anote la sede. No incluya recomendaciones de inversión.\n"
+        "Entregue la Presentación ejecutiva.\n\n"
+        "Esta práctica usa Hoja de cálculo. / This practice uses Hoja de cálculo.\n"
+    )
+    reparada = reparar_anclajes_en_guia(lab, _TEMARIO_CIBEST)
+    assert "también usa" not in reparada and "also uses" not in reparada, reparada
+    assert reparada.count("Esta práctica usa") == 1
+    assert reparar_anclajes_en_guia(reparada, _TEMARIO_CIBEST) == reparada
+
+
+def test_a2e_degradar_lo_no_reparado_a_media_y_respetar_el_flag():
+    from referent_check import degradar_a2e_residual
+
+    def informe():
+        return {
+            "violaciones": [
+                {"verificacion": "A2e", "confianza": "alta", "detalle": "omision", "rol": "lugar", "valor": "a"},
+                {"verificacion": "A2e", "confianza": "alta", "detalle": "reemplazo", "rol": "entidad", "valor": "b"},
+                {"verificacion": "A2e", "confianza": "alta", "detalle": "prohibicion", "rol": "prohibicion", "valor": "c"},
+                {"verificacion": "A2e", "confianza": "alta", "detalle": "omision", "rol": "entregable", "valor": "d"},
+                {"verificacion": "B1", "confianza": "alta", "valor": "e"},
+            ]
+        }
+
+    uno = informe()
+    assert degradar_a2e_residual(uno) == 2
+    assert [v["confianza"] for v in uno["violaciones"]] == ["media", "media", "alta", "alta", "alta"]
+    assert uno["violaciones"][0].get("degradado") is True
+    os.environ["A2E_DEGRADE"] = "0"
+    try:
+        dos = informe()
+        assert degradar_a2e_residual(dos) == 0
+        assert all(v["confianza"] == "alta" for v in dos["violaciones"])
+    finally:
+        os.environ.pop("A2E_DEGRADE", None)
+
+
+def test_el_writer_degrada_a2e_en_el_ultimo_intento_sin_bloquear():
+    ruta = os.path.join(_HERE, "lambda", "strands_lab_writer", "strands_lab_writer.py")
+    codigo = open(ruta, encoding="utf-8").read()
+    assert "degradar_a2e_residual(referential_report)" in codigo
+    assert "if attempt >= MAX_LAB_GENERATION_ATTEMPTS:" in codigo
+    assert "except Exception as _exc_a2e" in codigo
+
+
+def test_las_dos_copias_de_referent_check_son_identicas():
+    a = open(os.path.join(_HERE, "lambda", "strands_lab_planner", "referent_check.py"), "rb").read()
+    b = open(os.path.join(_HERE, "lambda", "strands_lab_writer", "referent_check.py"), "rb").read()
+    assert a == b
 
 
 if __name__ == "__main__":
